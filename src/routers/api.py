@@ -3,6 +3,7 @@ import glob
 import json
 import shutil
 import tempfile
+from fastapi import Form
 
 import torch
 from zipfile import ZipFile
@@ -20,12 +21,15 @@ from src.configuration.config import DICOM_TEMP_PATH, outputDir
 # Config
 # ──────────────────────────────────────────────
 MODEL_NAME = "StanfordAIMI/XraySigLIP__vit-l-16-siglip-384__webli"
-CHECKPOINT = "/media/omen/392571a8-91fe-4ff9-aac6-79d0409b1b3f/home/omen/Documents/Megha/tb_work/training_with_attention_loss/best_model_attention_loss.pth"
+CHECKPOINT = r"C:\Users\Acer\Desktop\Office\X-ray-NormalVsAbnormal\Gradio-chexAgent-TB\checkpoint\version3.pt"
 dtype  = torch.float32
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 os.makedirs(DICOM_TEMP_PATH, exist_ok=True)
 os.makedirs(outputDir, exist_ok=True)
+
+VIEW_MAP = {"AP": 1, "PA": 0, "Lateral": 2}
+SEX_MAP  = {"M": 0, "F": 1}
 
 
 # ──────────────────────────────────────────────
@@ -45,7 +49,7 @@ del _vision_full                                  # free the text tower
 print("[startup] Loading CheXagentSigLIPBinary checkpoint ...")
 _model = CheXagentSigLIPBinary(vision_encoder=vision_encoder)
 _ckpt  = torch.load(CHECKPOINT, map_location=device)
-_model.load_state_dict(_ckpt["model_state"])
+_model.load_state_dict(_ckpt)
 _model.to(device).eval()
 print("[startup] Model ready.")
 
@@ -53,7 +57,7 @@ print("[startup] Model ready.")
 # ──────────────────────────────────────────────
 # ONE router only — do not declare this twice
 # ──────────────────────────────────────────────
-router = APIRouter(tags=["TB Detection"])
+router = APIRouter(tags=["Abnormality Detection"])
 
 
 # ──────────────────────────────────────────────
@@ -84,10 +88,14 @@ def preprocess_image(image_path: str) -> torch.Tensor:
 # Step 1 of 2: upload ZIP, run inference, get file_id
 # ──────────────────────────────────────────────
 @router.post("/predictdiseasev2/")
-async def predict_disease_v2(file: UploadFile = File(...)):
+async def predict_disease_v2(
+    file: UploadFile = File(...),
+    view: str = Form(...),
+    sex: str = Form(...)
+):
     """
     Upload a ZIP containing a DICOM chest X-ray.
-    Runs TB classification.
+    Runs Normal-Abnormal classification.
 
     Returns:
         { "file_id": "tmpXXXXXX" }
@@ -129,15 +137,22 @@ async def predict_disease_v2(file: UploadFile = File(...)):
         # ── 5. Preprocess image ──────────────────────────────────────────
         pixel_values = preprocess_image(output_path)   # (1, C, H, W)
 
+        sex  = sex.capitalize()
+        view_tensor = torch.tensor([VIEW_MAP[view]], dtype=torch.long).to(device)
+        sex_tensor  = torch.tensor([SEX_MAP[sex]], dtype=torch.long).to(device)
+
+        print("View:", view)
+        print("Sex:", sex)
+
         # ── 6. Inference ─────────────────────────────────────────────────
         with torch.no_grad():
-            logits, attention, pooling_attn_weights = _model(pixel_values)
+            logits, attention, pooling_attn_weights = _model(pixel_values, view_tensor, sex_tensor)
             # logits shape: (1, 1)
 
         # ── 7. Post-process ──────────────────────────────────────────────
         prob    = torch.sigmoid(logits).squeeze().item()   # scalar float
         pred    = 1 if prob >= 0.5 else 0
-        finding = "TB positive" if pred == 1 else "Normal"
+        finding = "Abnormal" if pred == 1 else "Normal"
 
         # ── 8. Save finding to predictions.json ──────────────────────────
         predictions   = {"finding": finding}
@@ -172,12 +187,12 @@ async def predict_disease_v2(file: UploadFile = File(...)):
 @router.get("/json/{file_id}")
 async def get_json_object(file_id: str):
     """
-    Fetch TB finding result using file_id returned from /predictdiseasev2/
+    Fetch Normal-Abnormal finding result using file_id returned from /predictdiseasev2/
 
     Returns:
         { "finding": "Normal" }
         or
-        { "finding": "TB positive" }
+        { "finding": "Abnormal" }
     """
     path     = os.path.join(DICOM_TEMP_PATH, file_id, "predictions.json")
     dir_path = os.path.join(DICOM_TEMP_PATH, file_id)
