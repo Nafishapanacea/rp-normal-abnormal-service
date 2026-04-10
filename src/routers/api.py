@@ -3,105 +3,27 @@ import glob
 import json
 import shutil
 import tempfile
-from fastapi import Form
 
 import torch
 from zipfile import ZipFile
-from PIL import Image
 from fastapi import APIRouter, File, UploadFile, HTTPException
 from fastapi.responses import JSONResponse
-from transformers import AutoModel, AutoProcessor, AutoConfig
 
-from model.model import CheXagentSigLIPBinary
-from utils.utils import dicom_to_image
-from src.configuration.config import DICOM_TEMP_PATH, outputDir
-
-
-# ──────────────────────────────────────────────
-# Config
-# ──────────────────────────────────────────────
-MODEL_NAME = "StanfordAIMI/XraySigLIP__vit-l-16-siglip-384__webli"
-CHECKPOINT = r"C:\Users\Acer\Desktop\Office\X-ray-NormalVsAbnormal\Gradio-chexAgent-TB\checkpoint\version3.pt"
-dtype  = torch.float32
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+from model.model import load_na_model
+from utils.utils import dicom_to_image, extract_dicom_metadata, preprocess_image
+from src.configuration.config import DICOM_TEMP_PATH, outputDir, dtype, device, VIEW_MAP, SEX_MAP
 
 os.makedirs(DICOM_TEMP_PATH, exist_ok=True)
 os.makedirs(outputDir, exist_ok=True)
 
-VIEW_MAP = {"AP": 1, "PA": 0, "Lateral": 2}
-SEX_MAP  = {"M": 0, "F": 1}
-
-
-# ──────────────────────────────────────────────
-# Load model ONCE at module import (not per request)
-# ──────────────────────────────────────────────
-print("[startup] Loading XraySigLIP processor ...")
-processor = AutoProcessor.from_pretrained(MODEL_NAME, trust_remote_code=True)
-
-print("[startup] Loading vision encoder ...")
-_config      = AutoConfig.from_pretrained(MODEL_NAME, trust_remote_code=True)
-_vision_full = AutoModel.from_pretrained(
-    MODEL_NAME, config=_config, trust_remote_code=True
-).to(device, dtype)
-vision_encoder = _vision_full.vision_model
-del _vision_full                                  # free the text tower
-
-print("[startup] Loading CheXagentSigLIPBinary checkpoint ...")
-_model = CheXagentSigLIPBinary(vision_encoder=vision_encoder)
-_ckpt  = torch.load(CHECKPOINT, map_location=device)
-_model.load_state_dict(_ckpt)
-_model.to(device).eval()
-print("[startup] Model ready.")
-
-
-# ──────────────────────────────────────────────
-# ONE router only — do not declare this twice
-# ──────────────────────────────────────────────
+model = load_na_model()
 router = APIRouter(tags=["Abnormality Detection"])
 
-
-# ──────────────────────────────────────────────
-# Helper — image preprocessing
-# ──────────────────────────────────────────────
-def preprocess_image(image_path: str) -> torch.Tensor:
-    """
-    Open a PNG/JPG chest X-ray, handle 16-bit DICOM artifacts,
-    convert to RGB, run through XraySigLIP processor.
-
-    Returns pixel_values of shape (1, C, H, W) on the correct device.
-    """
-    image = Image.open(image_path)
-
-    # ── Convert any mode (L, RGBA, P ...) to RGB ─────────────────────────
-    image = image.convert("RGB")
-
-    # ── XraySigLIP processor ─────────────────────────────────────────────
-    inputs       = processor(images=image, return_tensors="pt")
-    pixel_values = inputs["pixel_values"]            # (1, C, H, W)
-    pixel_values = pixel_values.to(device, dtype)
-
-    return pixel_values
-
-
-# ──────────────────────────────────────────────
-# ENDPOINT 1 — POST /predictdiseasev2/
-# Step 1 of 2: upload ZIP, run inference, get file_id
-# ──────────────────────────────────────────────
-@router.post("/predictdiseasev2/")
-async def predict_disease_v2(
+@router.post("/predictdisease/")
+async def predict_disease(
     file: UploadFile = File(...),
-    view: str = Form(...),
-    sex: str = Form(...)
 ):
-    """
-    Upload a ZIP containing a DICOM chest X-ray.
-    Runs Normal-Abnormal classification.
-
-    Returns:
-        { "file_id": "tmpXXXXXX" }
-
-    Then call GET /json/{file_id} to get the finding.
-    """
+    
     temp_dir = tempfile.mkdtemp(dir=DICOM_TEMP_PATH)
 
     try:
@@ -129,6 +51,9 @@ async def predict_disease_v2(
 
         dicom_path  = file_paths[0]
         print("DICOM FILE:", dicom_path)
+
+        sex, view = extract_dicom_metadata(dicom_path)
+
         output_path = os.path.splitext(dicom_path)[0] + ".png"
 
         # ── 4. DICOM → PNG ───────────────────────────────────────────────
@@ -141,13 +66,9 @@ async def predict_disease_v2(
         view_tensor = torch.tensor([VIEW_MAP[view]], dtype=torch.long).to(device)
         sex_tensor  = torch.tensor([SEX_MAP[sex]], dtype=torch.long).to(device)
 
-        print("View:", view)
-        print("Sex:", sex)
-
         # ── 6. Inference ─────────────────────────────────────────────────
         with torch.no_grad():
-            logits, attention, pooling_attn_weights = _model(pixel_values, view_tensor, sex_tensor)
-            # logits shape: (1, 1)
+            logits, _, _ = model(pixel_values, view_tensor, sex_tensor)
 
         # ── 7. Post-process ──────────────────────────────────────────────
         prob    = torch.sigmoid(logits).squeeze().item()   # scalar float
@@ -180,20 +101,9 @@ async def predict_disease_v2(
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-# ──────────────────────────────────────────────
-# ENDPOINT 2 — GET /json/{file_id}
-# Step 2 of 2: fetch finding using file_id
-# ──────────────────────────────────────────────
 @router.get("/json/{file_id}")
 async def get_json_object(file_id: str):
-    """
-    Fetch Normal-Abnormal finding result using file_id returned from /predictdiseasev2/
 
-    Returns:
-        { "finding": "Normal" }
-        or
-        { "finding": "Abnormal" }
-    """
     path     = os.path.join(DICOM_TEMP_PATH, file_id, "predictions.json")
     dir_path = os.path.join(DICOM_TEMP_PATH, file_id)
 

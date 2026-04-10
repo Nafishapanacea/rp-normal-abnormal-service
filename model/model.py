@@ -1,5 +1,7 @@
 import torch
 import torch.nn as nn
+from src.configuration.config import MODEL_NAME, CHECKPOINT, device
+from transformers import AutoModel, AutoConfig
 
 class CheXagentSigLIPBinary(nn.Module):
     def __init__(self, vision_encoder):
@@ -42,3 +44,23 @@ class CheXagentSigLIPBinary(nn.Module):
         logits = self.classifier(combined)     
         
         return logits,attention,self.pooling_attn_weights
+    
+
+def load_na_model():
+    config = AutoConfig.from_pretrained(MODEL_NAME, trust_remote_code=True)
+
+    vision_full = AutoModel.from_pretrained(
+        MODEL_NAME,
+        config=config,
+        trust_remote_code=True
+    )
+
+    vision = vision_full.vision_model.to(device)
+
+    model = CheXagentSigLIPBinary(vision).to(device)
+
+    ckpt = torch.load(CHECKPOINT, map_location=device)
+    model.load_state_dict(ckpt)
+
+    model.eval()
+    return model
