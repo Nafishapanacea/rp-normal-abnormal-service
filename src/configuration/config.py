@@ -4,7 +4,7 @@ DICOM_TEMP_PATH = '/tmp/dicom_uploads'
 outputDir       = 'outputs'
 
 MODEL_NAME = "StanfordAIMI/XraySigLIP__vit-l-16-siglip-384__webli"
-CHECKPOINT = "/home/omen/Documents/rp-CXR-normal-abnormal-service/version3.pt"
+CHECKPOINT = "/home/ubuntu/Documents/rp-x-ray-normal-abnormal/rp-normal-abnormal-service/version3.pt"
 dtype  = torch.float32
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 

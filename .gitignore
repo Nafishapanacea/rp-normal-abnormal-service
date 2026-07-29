@@ -4,3 +4,6 @@ Akal-Hospital_data.csv
 input.csv
 inference.ipynb
 Akal-data.ipynb
+version3.pt
+__pycache__/
+*.pyc
